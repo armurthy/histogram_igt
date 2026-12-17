@@ -272,6 +272,27 @@ static void set_pixel_factor(data_t *data, enum pipe pipe, uint32_t *ietlutentri
 	igt_crtc_replace_prop_blob(crtc, IGT_CRTC_IET_LUT,
 				   &iet_sample, sizeof(iet_sample));
 }
+
+static void iet_get_caps(data_t *data, enum pipe pipe, struct drm_iet_caps *caps)
+{
+	drmModePropertyBlobRes *blob;
+	uint64_t prop_id;
+
+	prop_id = igt_crtc_get_prop(&data->display.crtcs[pipe], IGT_CRTC_IET_LUT_CAPS);
+	igt_assert_f(prop_id, "No IET_LUT_CAPS property for pipe %s\n",
+		     kmstest_pipe_name(pipe));
+
+	blob = drmModeGetPropertyBlob(data->drm_fd, prop_id);
+	igt_assert_f(blob && blob->data, "Failed to get IET_LUT_CAPS blob for pipe %s\n",
+		     kmstest_pipe_name(pipe));
+	memcpy(caps, blob->data, sizeof(*caps));
+	drmModeFreePropertyBlob(blob);
+
+	igt_debug("IET LUT Caps on pipe %s:\n"
+		  "  iet_mode           = 0x%x\n"
+		  "  nr_iet_lut_entries = %u\n",
+		  kmstest_pipe_name(pipe), caps->iet_mode, caps->nr_iet_lut_entries);
+}
 #endif
 
 #ifdef HAVE_LIBGHE
@@ -280,11 +301,9 @@ static void algo_image_enhancement_factor(data_t *data, enum pipe pipe,
 					  drmModePropertyBlobRes *global_hist_blob)
 {
 	struct drm_histogram *histogram_data;
-	drmModePropertyBlobRes *iet_caps_blob;
 	struct drm_iet_caps iet_caps = {0};
 	struct globalhist_args args = {0};
 	drmModeModeInfo *mode;
-	int64_t prop_id;
 	int i;
 
 	mode = igt_output_get_mode(output);
@@ -304,26 +323,7 @@ static void algo_image_enhancement_factor(data_t *data, enum pipe pipe,
 		  args.histogrammode, args.binscount,
 		  args.resolution_x, args.resolution_y);
 
-	/* Read IET_LUT_CAPS */
-	prop_id = igt_crtc_get_prop(&data->display.crtcs[pipe],
-				    IGT_CRTC_IET_LUT_CAPS);
-	igt_assert_f(prop_id, "No IET_LUT_CAPS property for pipe %s\n",
-		     kmstest_pipe_name(pipe));
-
-	iet_caps_blob = drmModeGetPropertyBlob(data->drm_fd, prop_id);
-	igt_assert_f(iet_caps_blob && iet_caps_blob->data,
-		     "Failed to get IET_LUT_CAPS blob for pipe %s\n",
-		     kmstest_pipe_name(pipe));
-
-	memcpy(&iet_caps, iet_caps_blob->data, sizeof(iet_caps));
-	drmModeFreePropertyBlob(iet_caps_blob);
-
-	igt_debug("IET LUT Caps on pipe %s:\n"
-		  "  iet_mode           = 0x%x\n"
-		  "  nr_iet_lut_entries = %u\n",
-		  kmstest_pipe_name(pipe),
-		  iet_caps.iet_mode,
-		  iet_caps.nr_iet_lut_entries);
+	iet_get_caps(data, pipe, &iet_caps);
 
 	igt_debug("Making call to global histogram algorithm.\n");
 
@@ -345,16 +345,14 @@ static void dpst_image_enhancement_factor(data_t *data, enum pipe pipe,
 					  drmModePropertyBlobRes *global_hist_blob)
 {
 	int i;
-	uint64_t prop_id;
 	int max_brightness;
 	int initial_brightness;
 	int actual_brightness;
 	int expected_brightness;
 	drmModeModeInfo *mode;
 	DD_DPST_ARGS args = {0};
-	struct drm_iet_caps *iet_caps;
+	struct drm_iet_caps iet_caps = {0};
 	struct drm_histogram *histogram_data;
-	drmModePropertyBlobRes *iet_caps_blob;
 	igt_backlight_context_t context = {
 		.backlight_dir_path = BACKLIGHT_PATH,
 		.path = "intel_backlight",
@@ -376,25 +374,7 @@ static void dpst_image_enhancement_factor(data_t *data, enum pipe pipe,
 		  (int)args.Aggressiveness_Level, (int)args.Resolution_X,
 		  (int)args.Resolution_Y);
 
-	/* Read IET_LUT_CAPS */
-	prop_id = igt_crtc_get_prop(&data->display.crtcs[pipe],
-				    IGT_CRTC_IET_LUT_CAPS);
-	igt_assert_f(prop_id, "No IET_LUT_CAPS property for pipe %s\n",
-			       kmstest_pipe_name(pipe));
-
-        iet_caps_blob = drmModeGetPropertyBlob(data->drm_fd, prop_id);
-	igt_assert_f(iet_caps_blob && iet_caps_blob->data,
-		     "Failed to get IET_LUT_CAPS blob for pipe %s\n",
-		     kmstest_pipe_name(pipe));
-
-	iet_caps = (struct drm_iet_caps *)iet_caps_blob->data;
-
-	igt_debug("IET LUT Caps on pipe %s:\n"
-		  "  iet_mode           = 0x%x\n"
-		  "  nr_iet_lut_entries = %u\n",
-		  kmstest_pipe_name(pipe),
-		  iet_caps->iet_mode,
-		  iet_caps->nr_iet_lut_entries);
+	iet_get_caps(data, pipe, &iet_caps);
 
 	/* Read max_brightness for tolerance */
 	igt_backlight_read(&max_brightness, "max_brightness", &context);
@@ -413,10 +393,8 @@ static void dpst_image_enhancement_factor(data_t *data, enum pipe pipe,
 
 	igt_debug("Writing DPST pixel factor blob and adjusting brightness.\n");
 	set_pixel_factor(data, pipe, args.DietFactor,
-			 iet_caps->nr_iet_lut_entries + 1,
-			 iet_caps->iet_mode);
-
-	drmModeFreePropertyBlob(iet_caps_blob);
+			 iet_caps.nr_iet_lut_entries + 1,
+			 iet_caps.iet_mode);
 
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 
