@@ -31,6 +31,8 @@
 
 #define BACKLIGHT_PATH "/sys/class/backlight"
 #define DPST_MAX_AGGRESSIVENESS   3
+/* DD_DPST_ARGS.AlgorithmVersion for DPST 8.0; the public header has no name for it */
+#define DPST_ALGORITHM_VERSION_8_0	80
 #endif
 
 #define GLOBAL_HIST_DISABLE		0
@@ -65,6 +67,13 @@
  * Description: Test to enable histogram, flip color fbs, wait for histogram event
  *              and then read the histogram data and enhance pixels by multiplying
  *              by a pixel factor using DPST algorithm with brightness adjustment
+ *
+ * SUBTEST: dpst-reference-capture
+ * Description: On an eDP panel, flip from black to a 25% gray image and, at
+ *              the maximum DPST aggressiveness level, capture backlight, pipe
+ *              CRC, histogram and IET entry once with a neutral IET entry and
+ *              once with the DPST library entry, and log them as reference
+ *              values for the DPST effect on brightness
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -74,6 +83,19 @@ typedef struct data {
 	igt_fb_t fb[5];
 	igt_display_t display;
 	struct drm_histogram_caps caps_data;
+
+	/*
+	 * eDP DPST tests. Kept here so edp_cleanup() can undo everything
+	 * after the igt_dynamic block, also when the subtest failed.
+	 */
+	enum pipe edp_pipe;
+	igt_output_t *edp_output;
+	igt_backlight_context_t bl;
+	int orig_brightness;		/* -1: nothing to restore */
+	struct drm_iet_caps iet_caps;
+	igt_pipe_crc_t *pipe_crc;
+	struct igt_fb black_fb;
+	struct igt_fb gray_fb;
 } data_t;
 
 typedef void (*test_t)(data_t*, enum pipe, igt_output_t*, drmModePropertyBlobRes*);
@@ -476,6 +498,434 @@ static void flip_fb(data_t *data, enum pipe pipe, igt_output_t *output, struct i
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 }
 
+#ifdef HAVE_LIBDPST
+/*
+ * dpst-reference-capture
+ *
+ * Flip from black to 25% gray, then at the maximum aggressiveness level
+ * measure the panel once with a neutral IET entry (pixels x1.0, backlight 100%) and once with
+ * the entry computed by the DPST library, and log both. This is a
+ * data-gathering test: it only asserts that the captured data is usable,
+ * not that the DPST result is good.
+ */
+#define DPST_REF_BRIGHTNESS_PCT		80	/* start brightness, % of max */
+#define DPST_IET_ENTRY_LEN		(DPST_IET_LUT_LENGTH + 1)
+/* The kernel programs IET samples in 1.9 fixed point, so 512 is 1.0 */
+#define IET_SAMPLE_UNITY		512
+/* Last element of an IET entry: backlight in x100 percent, 10000 is 100% */
+#define IET_BACKLIGHT_FULL		10000
+#define DPST_LIB_MAX_CALLS		1000
+#define DPST_LIB_STABLE_CALLS		5
+#define HIST_EVENT_TIMEOUT_S		2
+#define HIST_EVENT_RETRIES		5
+#define BL_SETTLE_MAX_FRAMES		30
+
+/*
+ * 25% gray is dark enough that DPST has room to dim the backlight. The bins
+ * split the pixel range evenly, so a solid gray lands in the bin at the same
+ * fraction of the bin count: 0.25 * 32 = bin 8, at any pixel bit depth.
+ */
+#define DPST_REF_GRAY			0.25
+#define DPST_REF_PEAK_BIN		((int)(DPST_REF_GRAY * DPST_BIN_COUNT))
+
+struct hist_bins {
+	uint32_t bin[DPST_BIN_COUNT];
+	uint64_t sum;
+	int peak;
+};
+
+struct dpst_ref_capture {
+	int bl_set;		/* brightness written before enabling the histogram */
+	int bl_base;		/* actual_brightness with the neutral entry */
+	int bl_dpst;		/* actual_brightness with the library entry */
+	int bl_restored;	/* actual_brightness after neutral entry + disable */
+	int lib_calls;
+	bool lib_converged;
+	struct hist_bins hist;
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	igt_crc_t crc_base;
+	igt_crc_t crc_dpst;
+};
+
+/* eDP fixture */
+
+/* The exit handler gets no data pointer, so it reaches the state here */
+static data_t *exit_data;
+
+static void edp_restore_brightness(data_t *data)
+{
+	if (data->orig_brightness < 0)
+		return;
+
+	igt_backlight_write(data->orig_brightness, "brightness", &data->bl);
+	data->orig_brightness = -1;
+}
+
+/* On crash or signal, display commits are unsafe: only restore brightness */
+static void edp_exit_handler(int sig)
+{
+	if (exit_data)
+		edp_restore_brightness(exit_data);
+}
+
+static void edp_setup(data_t *data, enum pipe pipe, igt_output_t *output)
+{
+	static bool exit_handler_installed;
+	drmModeModeInfo *mode = igt_output_get_mode(output);
+	struct drm_histogram_caps hist_caps;
+
+	data->edp_pipe = pipe;
+	data->edp_output = output;
+	data->orig_brightness = -1;
+
+	memset(&data->bl, 0, sizeof(data->bl));
+	snprintf(data->bl.backlight_dir_path, sizeof(data->bl.backlight_dir_path),
+		 "%s", BACKLIGHT_PATH);
+	snprintf(data->bl.path, sizeof(data->bl.path), "intel_backlight");
+
+	igt_require_f(igt_backlight_read(&data->bl.max, "max_brightness", &data->bl) == 0,
+		      "No %s/%s\n", BACKLIGHT_PATH, data->bl.path);
+	igt_require_f(data->bl.max > 0, "%s/%s has max_brightness 0\n",
+		      BACKLIGHT_PATH, data->bl.path);
+	igt_assert_eq(igt_backlight_read(&data->orig_brightness, "brightness",
+					 &data->bl), 0);
+
+	exit_data = data;
+	if (!exit_handler_installed) {
+		igt_install_exit_handler(edp_exit_handler);
+		exit_handler_installed = true;
+	}
+
+	igt_assert(igt_create_color_fb(data->drm_fd, mode->hdisplay, mode->vdisplay,
+				       DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR,
+				       0, 0, 0, &data->black_fb));
+	igt_assert(igt_create_color_fb(data->drm_fd, mode->hdisplay, mode->vdisplay,
+				       DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR,
+				       DPST_REF_GRAY, DPST_REF_GRAY, DPST_REF_GRAY,
+				       &data->gray_fb));
+
+	/* Modeset with something on screen before reading caps */
+	flip_fb(data, pipe, output, &data->black_fb);
+
+	iet_get_caps(data, pipe, &data->iet_caps);
+	igt_assert_f(data->iet_caps.nr_iet_lut_entries == DPST_IET_LUT_LENGTH,
+		     "IET LUT length mismatch: kernel %u, DPST library %d\n",
+		     data->iet_caps.nr_iet_lut_entries, DPST_IET_LUT_LENGTH);
+
+	get_histogram_caps(data, pipe, &hist_caps);
+	igt_assert_f(hist_caps.bins_count == DPST_BIN_COUNT,
+		     "Histogram bin count mismatch: kernel %u, DPST library %d\n",
+		     hist_caps.bins_count, DPST_BIN_COUNT);
+}
+
+/* Runs after the subtest whether it passed or failed */
+static void edp_cleanup(data_t *data)
+{
+	if (!data->edp_output)
+		return;
+
+	if (data->pipe_crc) {
+		igt_pipe_crc_free(data->pipe_crc);
+		data->pipe_crc = NULL;
+	}
+
+	/* Histogram off (cancels pending IET writes), output off */
+	cleanup_pipe(data, data->edp_pipe, data->edp_output);
+	/* After the histogram is off, so DPST cannot dim the panel again */
+	edp_restore_brightness(data);
+
+	igt_remove_fb(data->drm_fd, &data->black_fb);
+	igt_remove_fb(data->drm_fd, &data->gray_fb);
+
+	data->edp_output = NULL;
+	exit_data = NULL;
+}
+
+typedef void (*edp_test_t)(data_t *data);
+
+/*
+ * DPST is restricted to eDP: run the test once, on the first eDP output
+ * driven by a pipe with histogram support.
+ */
+static void run_edp_test(data_t *data, edp_test_t test)
+{
+	igt_output_t *output;
+	igt_crtc_t *crtc;
+
+	for_each_crtc(&data->display, crtc) {
+		if (!igt_crtc_has_prop(crtc, IGT_CRTC_HISTOGRAM_CAPS))
+			continue;
+
+		for_each_valid_output_on_crtc(&data->display, crtc, output) {
+			if (output->config.connector->connector_type !=
+			    DRM_MODE_CONNECTOR_eDP)
+				continue;
+
+			igt_display_reset(&data->display);
+			igt_output_set_crtc(output, crtc);
+			if (!intel_pipe_output_combo_valid(&data->display))
+				continue;
+
+			igt_dynamic_f("pipe-%s-%s", kmstest_pipe_name(crtc->pipe),
+				      igt_output_name(output)) {
+				edp_setup(data, crtc->pipe, output);
+				test(data);
+			}
+
+			/* Reached on pass and on failed asserts alike */
+			edp_cleanup(data);
+			return;
+		}
+	}
+
+	igt_skip("No connected eDP output on a pipe with histogram support.\n");
+}
+
+/* Helpers */
+
+/* Read actual_brightness once per frame until two reads agree */
+static int bl_read_settled(data_t *data)
+{
+	igt_crtc_t *crtc = igt_crtc_for_pipe(&data->display, data->edp_pipe);
+	int prev = -1, cur = -1;
+	int i;
+
+	for (i = 0; i < BL_SETTLE_MAX_FRAMES; i++) {
+		igt_wait_for_vblank_count(crtc, 1);
+		igt_assert_eq(igt_backlight_read(&cur, "actual_brightness", &data->bl), 0);
+		if (cur == prev)
+			return cur;
+		prev = cur;
+	}
+
+	igt_warn("actual_brightness did not settle within %d frames\n",
+		 BL_SETTLE_MAX_FRAMES);
+
+	return cur;
+}
+
+/* Pixels x1.0 and backlight 100%: an entry that changes nothing */
+static void iet_neutral_entry(uint32_t entry[DPST_IET_ENTRY_LEN])
+{
+	int i;
+
+	for (i = 0; i < DPST_IET_LUT_LENGTH; i++)
+		entry[i] = IET_SAMPLE_UNITY;
+	entry[DPST_IET_LUT_LENGTH] = IET_BACKLIGHT_FULL;
+}
+
+static void iet_commit(data_t *data, uint32_t entry[DPST_IET_ENTRY_LEN])
+{
+	set_pixel_factor(data, data->edp_pipe, entry, DPST_IET_ENTRY_LEN,
+			 data->iet_caps.iet_mode);
+	igt_display_commit2(&data->display, COMMIT_ATOMIC);
+}
+
+/*
+ * Flip from the contrast fb to the pattern fb and wait for the histogram
+ * event caused by that change. The contrast fb's own events are flushed
+ * first, so the histogram read afterwards belongs to the pattern.
+ */
+static bool hist_wait_event(data_t *data, struct igt_fb *contrast,
+			    struct igt_fb *pattern)
+{
+	igt_crtc_t *crtc = igt_crtc_for_pipe(&data->display, data->edp_pipe);
+	struct udev_monitor *mon = igt_watch_uevents();
+	bool got_event = false;
+	int i;
+
+	for (i = 0; i < HIST_EVENT_RETRIES && !got_event; i++) {
+		flip_fb(data, data->edp_pipe, data->edp_output, contrast);
+		igt_wait_for_vblank_count(crtc, 2);
+		igt_flush_uevents(mon);
+
+		flip_fb(data, data->edp_pipe, data->edp_output, pattern);
+		got_event = igt_global_histogram_event_detected(mon, HIST_EVENT_TIMEOUT_S);
+	}
+
+	igt_cleanup_uevents(mon);
+
+	return got_event;
+}
+
+static void hist_read_bins(data_t *data, struct hist_bins *out)
+{
+	drmModePropertyBlobRes *blob;
+	struct drm_histogram *hist;
+	int i;
+
+	memset(out, 0, sizeof(*out));
+
+	blob = get_global_histogram_data(data, data->edp_pipe);
+	igt_assert_f(blob && blob->data, "Failed to get HISTOGRAM_DATA blob\n");
+	hist = blob->data;
+
+	/* The kernel may append the IET write progress after the bins */
+	igt_assert_f(hist->nr_elements >= DPST_BIN_COUNT,
+		     "Histogram has %u elements, need at least %d\n",
+		     hist->nr_elements, DPST_BIN_COUNT);
+
+	for (i = 0; i < DPST_BIN_COUNT; i++) {
+		out->bin[i] = hist->max_rgb[i];
+		out->sum += out->bin[i];
+		if (out->bin[i] > out->bin[out->peak])
+			out->peak = i;
+	}
+
+	drmModeFreePropertyBlob(blob);
+}
+
+/*
+ * Run the DPST library on one histogram until its output stops changing.
+ * The library keeps static state and smooths its output over calls, so a
+ * single call returns a partly converged result.
+ */
+static bool dpst_compute_entry(const struct hist_bins *hist, uint32_t aggr,
+			       drmModeModeInfo *mode,
+			       uint32_t entry[DPST_IET_ENTRY_LEN], int *nr_calls)
+{
+	uint32_t prev[DPST_IET_ENTRY_LEN] = {};
+	DD_DPST_ARGS args = {};
+	int stable = 0;
+	int i;
+
+	args.PipeId = DPST_PIPE_A;
+	args.AlgorithmVersion = DPST_ALGORITHM_VERSION_8_0;
+	args.Aggressiveness_Level = aggr;
+	args.Resolution_X = mode->hdisplay;
+	args.Resolution_Y = mode->vdisplay;
+	memcpy(args.Histogram, hist->bin, sizeof(args.Histogram));
+
+	for (i = 1; i <= DPST_LIB_MAX_CALLS; i++) {
+		set_histogram_data_bin(&args);
+
+		if (!memcmp(prev, args.DietFactor, sizeof(prev))) {
+			if (++stable >= DPST_LIB_STABLE_CALLS)
+				break;
+		} else {
+			stable = 0;
+		}
+		memcpy(prev, args.DietFactor, sizeof(prev));
+	}
+
+	memcpy(entry, args.DietFactor, sizeof(args.DietFactor));
+	*nr_calls = min(i, DPST_LIB_MAX_CALLS);
+
+	if (stable < DPST_LIB_STABLE_CALLS) {
+		igt_warn("DPST library did not converge in %d calls\n",
+			 DPST_LIB_MAX_CALLS);
+		return false;
+	}
+
+	return true;
+}
+
+/* Test */
+
+static void dpst_ref_log(uint64_t pixels, int tol,
+			 const struct dpst_ref_capture *cap)
+{
+	char line[1024];
+	double saving;
+	int i, len;
+
+	saving = cap->bl_base ?
+		 100.0 * (cap->bl_base - cap->bl_dpst) / cap->bl_base : 0.0;
+
+	igt_info("DPST-REF columns: bl_set,bl_base,bl_dpst,bl_restored,saving_pct,"
+		 "lib_bl,lib_calls,lib_converged,hist_peak,hist_peak_expected,"
+		 "hist_sum,pixels,lut_first,lut_mid,lut_last,crc_changed,bl_restore_ok\n");
+
+	/* grep for "DPST-REF," to collect the values */
+	igt_info("DPST-REF,%d,%d,%d,%d,%.1f,%u,%d,%s,%d,%d,%" PRIu64 ",%" PRIu64
+		 ",%u,%u,%u,%s,%s\n",
+		 cap->bl_set, cap->bl_base, cap->bl_dpst, cap->bl_restored,
+		 saving, cap->entry[DPST_IET_LUT_LENGTH],
+		 cap->lib_calls, cap->lib_converged ? "yes" : "no",
+		 cap->hist.peak, DPST_REF_PEAK_BIN,
+		 cap->hist.sum, pixels,
+		 cap->entry[1], cap->entry[DPST_IET_LUT_LENGTH / 2],
+		 cap->entry[DPST_IET_LUT_LENGTH - 1],
+		 igt_check_crc_equal(&cap->crc_base, &cap->crc_dpst) ? "no" : "yes",
+		 abs(cap->bl_restored - cap->bl_set) <= tol ? "yes" : "no");
+
+	len = snprintf(line, sizeof(line), "DPST-REF-HIST");
+	for (i = 0; i < DPST_BIN_COUNT; i++)
+		len += snprintf(line + len, sizeof(line) - len, ",%u", cap->hist.bin[i]);
+	igt_info("%s\n", line);
+
+	len = snprintf(line, sizeof(line), "DPST-REF-LUT");
+	for (i = 0; i < DPST_IET_ENTRY_LEN; i++)
+		len += snprintf(line + len, sizeof(line) - len, ",%u", cap->entry[i]);
+	igt_info("%s\n", line);
+}
+
+static void dpst_reference_capture(data_t *data)
+{
+	igt_crtc_t *crtc = igt_crtc_for_pipe(&data->display, data->edp_pipe);
+	drmModeModeInfo *mode = igt_output_get_mode(data->edp_output);
+	int tol = max(data->bl.max / 100, 1);
+	uint32_t neutral[DPST_IET_ENTRY_LEN];
+	struct dpst_ref_capture cap = {};
+	uint32_t lib_bl;
+
+	data->pipe_crc = igt_pipe_crc_new(data->drm_fd, crtc->crtc_index,
+					  IGT_PIPE_CRC_SOURCE_AUTO);
+	iet_neutral_entry(neutral);
+
+	igt_info("DPST aggressiveness level: %d\n", DPST_MAX_AGGRESSIVENESS);
+
+	/* 1. Known start brightness; the kernel caches it as "100%" on enable */
+	cap.bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
+	igt_assert_eq(igt_backlight_write(cap.bl_set, "brightness", &data->bl), 0);
+
+	/* 2. Black is on screen since edp_setup(): enable the histogram */
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+
+	/* 3. Flip black -> gray and wait for the gray histogram */
+	igt_assert_f(hist_wait_event(data, &data->black_fb, &data->gray_fb),
+		     "No histogram event after flipping to gray\n");
+	hist_read_bins(data, &cap.hist);
+
+	if (abs(cap.hist.peak - DPST_REF_PEAK_BIN) > 1)
+		igt_warn("Histogram peak in bin %d, expected %d\n",
+			 cap.hist.peak, DPST_REF_PEAK_BIN);
+
+	/* 4. Baseline: neutral entry, pixels x1.0 and backlight 100% */
+	iet_commit(data, neutral);
+	cap.bl_base = bl_read_settled(data);
+	igt_pipe_crc_collect_crc(data->pipe_crc, &cap.crc_base);
+
+	igt_assert_f(abs(cap.bl_base - cap.bl_set) <= tol,
+		     "Neutral entry changed the backlight: set %d, read %d\n",
+		     cap.bl_set, cap.bl_base);
+
+	/* 5. Let the DPST library decide; never send 0%, it blanks the panel */
+	cap.lib_converged = dpst_compute_entry(&cap.hist, DPST_MAX_AGGRESSIVENESS,
+					       mode, cap.entry, &cap.lib_calls);
+	lib_bl = cap.entry[DPST_IET_LUT_LENGTH];
+	igt_assert_f(lib_bl > 0 && lib_bl <= IET_BACKLIGHT_FULL,
+		     "DPST library backlight %u out of range (0, %d]\n",
+		     lib_bl, IET_BACKLIGHT_FULL);
+
+	/* 6. DPST on */
+	iet_commit(data, cap.entry);
+	cap.bl_dpst = bl_read_settled(data);
+	igt_pipe_crc_collect_crc(data->pipe_crc, &cap.crc_dpst);
+
+	igt_assert_f(cap.bl_dpst <= cap.bl_base + tol,
+		     "DPST raised the backlight: base %d, dpst %d\n",
+		     cap.bl_base, cap.bl_dpst);
+
+	/* 7. Clean off: neutral entry first (kernel does not restore), then disable */
+	iet_commit(data, neutral);
+	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
+	cap.bl_restored = bl_read_settled(data);
+
+	dpst_ref_log((uint64_t)mode->hdisplay * mode->vdisplay, tol, &cap);
+}
+#endif
+
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
 {
 	int i;
@@ -583,6 +1033,15 @@ static void run_dpst_test(data_t *data, bool color_fb)
 #endif
 }
 
+static void run_dpst_reference_capture(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_reference_capture);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -628,6 +1087,12 @@ int igt_main()
 		     "by a pixel factor using DPST algorithm with brightness adjustment.");
 	igt_subtest_with_dynamic("dpst-color")
 		run_dpst_test(&data, true);
+
+	igt_describe("On an eDP panel, flip from black to 25% gray and, at the maximum "
+		     "DPST aggressiveness level, record backlight, pipe CRC, histogram and "
+		     "IET entry with a neutral IET entry and with the DPST library entry.");
+	igt_subtest_with_dynamic("dpst-reference-capture")
+		run_dpst_reference_capture(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
