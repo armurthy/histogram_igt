@@ -82,6 +82,13 @@
  *              aggressiveness level. The backlight must drop below the
  *              disabled reference, to the percentage of it that the entry
  *              requests
+ *
+ * SUBTEST: dpst-disable-restore
+ * Description: On an eDP panel, commit the DPST library entry for a 25% gray
+ *              image and then disable the histogram without restoring the
+ *              entry first. The kernel must bring the backlight back to the
+ *              disabled reference, without overshooting it, and the picture
+ *              back to its unenhanced pipe CRC
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -527,6 +534,8 @@ static void flip_fb(data_t *data, enum pipe pipe, igt_output_t *output, struct i
 #define HIST_EVENT_TIMEOUT_S		2
 #define HIST_EVENT_RETRIES		5
 #define BL_SETTLE_MAX_FRAMES		30
+/* Time allowed for the kernel to phase the backlight back after disable */
+#define DPST_RESTORE_MAX_FRAMES		120
 
 /*
  * 25% gray is dark enough that DPST has room to dim the backlight. The bins
@@ -993,6 +1002,69 @@ static void dpst_backlight_reduction(data_t *data)
 	iet_commit(data, neutral);
 	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
 }
+
+static void dpst_disable_restore(data_t *data)
+{
+	igt_crtc_t *crtc = igt_crtc_for_pipe(&data->display, data->edp_pipe);
+	int tol = max(data->bl.max / 100, 1);
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	igt_crc_t crc_ref, crc_restored;
+	int bl_set, bl_ref, bl_dpst, bl, bl_peak;
+	struct hist_bins hist;
+	int nr_calls, frames;
+
+	data->pipe_crc = igt_pipe_crc_new(data->drm_fd, crtc->crtc_index,
+					  IGT_PIPE_CRC_SOURCE_AUTO);
+
+	/* 1. Disabled reference: brightness and the unenhanced gray picture */
+	bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
+	igt_assert_eq(igt_backlight_write(bl_set, "brightness", &data->bl), 0);
+	bl_ref = bl_read_settled(data);
+
+	flip_fb(data, data->edp_pipe, data->edp_output, &data->gray_fb);
+	igt_pipe_crc_collect_crc(data->pipe_crc, &crc_ref);
+	flip_fb(data, data->edp_pipe, data->edp_output, &data->black_fb);
+
+	/* 2. Gray histogram, library entry, applied */
+	dpst_gray_entry(data, &hist, entry, &nr_calls);
+	igt_assert_f(entry[DPST_IET_LUT_LENGTH] < IET_BACKLIGHT_FULL,
+		     "DPST library asks for no backlight reduction on 25%% gray\n");
+
+	iet_commit(data, entry);
+	bl_dpst = bl_read_settled(data);
+	igt_assert_f(bl_dpst < bl_ref,
+		     "DPST did not reduce the backlight: reference %d, DPST %d\n",
+		     bl_ref, bl_dpst);
+
+	/* 3. Disable with the DPST entry still applied */
+	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
+
+	/* 4. Follow the backlight until it is back at the reference */
+	bl = bl_dpst;
+	bl_peak = bl_dpst;
+	for (frames = 0; frames < DPST_RESTORE_MAX_FRAMES; frames++) {
+		igt_wait_for_vblank_count(crtc, 1);
+		igt_assert_eq(igt_backlight_read(&bl, "actual_brightness", &data->bl), 0);
+		bl_peak = max(bl_peak, bl);
+		if (abs(bl - bl_ref) <= tol)
+			break;
+	}
+
+	igt_info("Backlight: reference %d, DPST %d, after disable %d (peak %d) in %d frames\n",
+		 bl_ref, bl_dpst, bl, bl_peak, frames);
+
+	igt_assert_f(abs(bl - bl_ref) <= tol,
+		     "Backlight not restored on histogram disable: reference %d, "
+		     "still %d after %d frames\n", bl_ref, bl, DPST_RESTORE_MAX_FRAMES);
+	igt_assert_f(bl_peak <= bl_ref + tol,
+		     "Backlight overshot on restore: reference %d, peak %d\n",
+		     bl_ref, bl_peak);
+
+	/* 5. The pixel enhancement must be gone too */
+	igt_pipe_crc_collect_crc(data->pipe_crc, &crc_restored);
+	igt_assert_f(igt_check_crc_equal(&crc_ref, &crc_restored),
+		     "Picture not restored on histogram disable\n");
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1120,6 +1192,15 @@ static void run_dpst_backlight_reduction(data_t *data)
 #endif
 }
 
+static void run_dpst_disable_restore(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_disable_restore);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1178,6 +1259,12 @@ int igt_main()
 		     "percentage of the disabled reference.");
 	igt_subtest_with_dynamic("dpst-backlight-reduction")
 		run_dpst_backlight_reduction(&data);
+
+	igt_describe("On an eDP panel, commit the DPST library entry for 25% gray and "
+		     "disable the histogram without restoring the entry first. The "
+		     "backlight and the picture must return to their disabled reference.");
+	igt_subtest_with_dynamic("dpst-disable-restore")
+		run_dpst_disable_restore(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
