@@ -89,6 +89,13 @@
  *              entry first. The kernel must bring the backlight back to the
  *              disabled reference, without overshooting it, and the picture
  *              back to its unenhanced pipe CRC
+ *
+ * SUBTEST: dpst-aggressiveness
+ * Description: On an eDP panel, for each DPST aggressiveness level from 1 to
+ *              the maximum, enable the histogram, flip from black to a black to
+ *              white gradient and commit the DPST library entry. A higher level must
+ *              request a lower backlight from the library, and the panel
+ *              backlight must not rise with the level
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -111,6 +118,7 @@ typedef struct data {
 	igt_pipe_crc_t *pipe_crc;
 	struct igt_fb black_fb;
 	struct igt_fb gray_fb;
+	struct igt_fb gradient_fb;
 } data_t;
 
 typedef void (*test_t)(data_t*, enum pipe, igt_output_t*, drmModePropertyBlobRes*);
@@ -653,6 +661,7 @@ static void edp_cleanup(data_t *data)
 
 	igt_remove_fb(data->drm_fd, &data->black_fb);
 	igt_remove_fb(data->drm_fd, &data->gray_fb);
+	igt_remove_fb(data->drm_fd, &data->gradient_fb);
 
 	data->edp_output = NULL;
 	exit_data = NULL;
@@ -1065,6 +1074,75 @@ static void dpst_disable_restore(data_t *data)
 	igt_assert_f(igt_check_crc_equal(&crc_ref, &crc_restored),
 		     "Picture not restored on histogram disable\n");
 }
+
+/*
+ * A full screen solid colour takes a path of the DPST library where some
+ * levels share their settings, so use a gradient: it fills all the bins
+ * evenly and every level gives a different result.
+ */
+static void dpst_aggressiveness(data_t *data)
+{
+	drmModeModeInfo *mode = igt_output_get_mode(data->edp_output);
+	uint32_t lib_bl[DPST_MAX_AGGRESSIVENESS + 1];
+	int bl[DPST_MAX_AGGRESSIVENESS + 1];
+	int tol = max(data->bl.max / 100, 1);
+	uint32_t neutral[DPST_IET_ENTRY_LEN];
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	struct hist_bins hist;
+	int bl_set, bl_ref, nr_calls;
+	uint32_t level;
+	cairo_t *cr;
+
+	iet_neutral_entry(neutral);
+
+	igt_assert(igt_create_fb(data->drm_fd, mode->hdisplay, mode->vdisplay,
+				 DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR,
+				 &data->gradient_fb));
+	cr = igt_get_cairo_ctx(data->drm_fd, &data->gradient_fb);
+	igt_paint_color_gradient(cr, 0, 0, mode->hdisplay, mode->vdisplay, 1, 1, 1);
+	igt_put_cairo_ctx(cr);
+
+	/* Disabled reference: the kernel saves this as "100%" on each enable */
+	bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
+	igt_assert_eq(igt_backlight_write(bl_set, "brightness", &data->bl), 0);
+	bl_ref = bl_read_settled(data);
+
+	/* One full DPST session per level, from histogram enable to disable */
+	for (level = 1; level <= DPST_MAX_AGGRESSIVENESS; level++) {
+		enable_and_verify_global_histogram(data, data->edp_pipe);
+		igt_assert_f(hist_wait_event(data, &data->black_fb, &data->gradient_fb),
+			     "No histogram event after flipping to the gradient\n");
+		hist_read_bins(data, &hist);
+
+		dpst_compute_entry(&hist, level, mode, entry, &nr_calls);
+		lib_bl[level] = entry[DPST_IET_LUT_LENGTH];
+		/* Never send 0%, it blanks the panel */
+		igt_assert_f(lib_bl[level] > 0 && lib_bl[level] <= IET_BACKLIGHT_FULL,
+			     "DPST library backlight %u out of range (0, %d] at level %u\n",
+			     lib_bl[level], IET_BACKLIGHT_FULL, level);
+
+		iet_commit(data, entry);
+		bl[level] = bl_read_settled(data);
+
+		igt_info("Level %u: library backlight %u/%d, panel backlight %d (reference %d), %d library calls\n",
+			 level, lib_bl[level], IET_BACKLIGHT_FULL, bl[level], bl_ref,
+			 nr_calls);
+
+		/* Neutral entry first (backlight back to the reference), then disable */
+		iet_commit(data, neutral);
+		configure_and_verify_histogram(data, data->edp_pipe,
+					       &data->caps_data, false);
+	}
+
+	for (level = 2; level <= DPST_MAX_AGGRESSIVENESS; level++) {
+		igt_assert_f(lib_bl[level] < lib_bl[level - 1],
+			     "DPST library backlight did not decrease from level %u to %u: %u -> %u\n",
+			     level - 1, level, lib_bl[level - 1], lib_bl[level]);
+		igt_assert_f(bl[level] <= bl[level - 1] + tol,
+			     "Panel backlight rose from level %u to %u: %d -> %d\n",
+			     level - 1, level, bl[level - 1], bl[level]);
+	}
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1201,6 +1279,15 @@ static void run_dpst_disable_restore(data_t *data)
 #endif
 }
 
+static void run_dpst_aggressiveness(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_aggressiveness);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1265,6 +1352,13 @@ int igt_main()
 		     "backlight and the picture must return to their disabled reference.");
 	igt_subtest_with_dynamic("dpst-disable-restore")
 		run_dpst_disable_restore(&data);
+
+	igt_describe("On an eDP panel, for each DPST aggressiveness level, enable the "
+		     "histogram, flip from black to a gradient and commit the DPST library "
+		     "entry. A higher level must request a lower backlight, and the panel "
+		     "backlight must not rise with the level.");
+	igt_subtest_with_dynamic("dpst-aggressiveness")
+		run_dpst_aggressiveness(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
