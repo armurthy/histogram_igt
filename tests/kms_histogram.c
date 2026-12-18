@@ -96,6 +96,13 @@
  *              white gradient and commit the DPST library entry. A higher level must
  *              request a lower backlight from the library, and the panel
  *              backlight must not rise with the level
+ *
+ * SUBTEST: dpst-negative-disabled
+ * Description: On an eDP panel, with the histogram never enabled, commit an
+ *              IET entry that boosts the pixels and halves the backlight. The
+ *              commit must succeed and be ignored: backlight, pipe CRC and
+ *              histogram events stay unchanged, also after the histogram is
+ *              enabled later
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -544,6 +551,9 @@ static void flip_fb(data_t *data, enum pipe pipe, igt_output_t *output, struct i
 #define BL_SETTLE_MAX_FRAMES		30
 /* Time allowed for the kernel to phase the backlight back after disable */
 #define DPST_RESTORE_MAX_FRAMES		120
+/* An IET entry with a clearly visible effect: pixels x1.25, backlight 50% */
+#define IET_SAMPLE_BOOST		640
+#define IET_BACKLIGHT_HALF		5000
 
 /*
  * 25% gray is dark enough that DPST has room to dim the backlight. The bins
@@ -1143,6 +1153,67 @@ static void dpst_aggressiveness(data_t *data)
 			     level - 1, level, bl[level - 1], bl[level]);
 	}
 }
+
+static void dpst_negative_disabled(data_t *data)
+{
+	igt_crtc_t *crtc = igt_crtc_for_pipe(&data->display, data->edp_pipe);
+	int tol = max(data->bl.max / 100, 1);
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	igt_crc_t crc_ref, crc_iet;
+	struct udev_monitor *mon;
+	int bl_set, bl_ref, bl_iet, bl_enabled;
+	bool got_event;
+	int i;
+
+	data->pipe_crc = igt_pipe_crc_new(data->drm_fd, crtc->crtc_index,
+					  IGT_PIPE_CRC_SOURCE_AUTO);
+
+	for (i = 0; i < DPST_IET_LUT_LENGTH; i++)
+		entry[i] = IET_SAMPLE_BOOST;
+	entry[DPST_IET_LUT_LENGTH] = IET_BACKLIGHT_HALF;
+
+	/* 1. Reference with the histogram never enabled: brightness and gray picture */
+	bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
+	igt_assert_eq(igt_backlight_write(bl_set, "brightness", &data->bl), 0);
+	bl_ref = bl_read_settled(data);
+
+	flip_fb(data, data->edp_pipe, data->edp_output, &data->gray_fb);
+	igt_pipe_crc_collect_crc(data->pipe_crc, &crc_ref);
+
+	/* 2. Commit the entry; igt_display_commit2() asserts that it succeeds */
+	mon = igt_watch_uevents();
+	igt_flush_uevents(mon);
+
+	iet_commit(data, entry);
+	bl_iet = bl_read_settled(data);
+	igt_pipe_crc_collect_crc(data->pipe_crc, &crc_iet);
+	got_event = igt_global_histogram_event_detected(mon, HIST_EVENT_TIMEOUT_S);
+	igt_cleanup_uevents(mon);
+
+	igt_info("Backlight: reference %d, after IET commit %d\n", bl_ref, bl_iet);
+
+	/* 3. The entry must have no effect */
+	igt_assert_f(abs(bl_iet - bl_ref) <= tol,
+		     "IET entry changed the backlight with the histogram disabled: %d -> %d\n",
+		     bl_ref, bl_iet);
+	igt_assert_f(igt_check_crc_equal(&crc_ref, &crc_iet),
+		     "IET entry changed the picture with the histogram disabled\n");
+	igt_assert_f(!got_event,
+		     "Histogram event with the histogram disabled\n");
+
+	/* 4. Enabling the histogram later must not apply the entry either */
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+	flip_fb(data, data->edp_pipe, data->edp_output, &data->black_fb);
+	bl_enabled = bl_read_settled(data);
+
+	igt_info("Backlight after histogram enable: %d\n", bl_enabled);
+
+	igt_assert_f(abs(bl_enabled - bl_ref) <= tol,
+		     "IET entry committed with the histogram disabled was applied "
+		     "after enable: backlight %d -> %d\n", bl_ref, bl_enabled);
+
+	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1288,6 +1359,15 @@ static void run_dpst_aggressiveness(data_t *data)
 #endif
 }
 
+static void run_dpst_negative_disabled(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_negative_disabled);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1359,6 +1439,12 @@ int igt_main()
 		     "backlight must not rise with the level.");
 	igt_subtest_with_dynamic("dpst-aggressiveness")
 		run_dpst_aggressiveness(&data);
+
+	igt_describe("On an eDP panel, with the histogram never enabled, commit an IET "
+		     "entry that boosts the pixels and halves the backlight. The commit "
+		     "must succeed and be ignored, also after the histogram is enabled.");
+	igt_subtest_with_dynamic("dpst-negative-disabled")
+		run_dpst_negative_disabled(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
