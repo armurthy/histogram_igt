@@ -74,6 +74,14 @@
  *              CRC, histogram and IET entry once with a neutral IET entry and
  *              once with the DPST library entry, and log them as reference
  *              values for the DPST effect on brightness
+ *
+ * SUBTEST: dpst-backlight-reduction
+ * Description: On an eDP panel, read the brightness with the histogram
+ *              disabled, then enable the histogram, flip from black to a 25%
+ *              gray image and commit the DPST library entry at the maximum
+ *              aggressiveness level. The backlight must drop below the
+ *              disabled reference, to the percentage of it that the entry
+ *              requests
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -820,7 +828,41 @@ static bool dpst_compute_entry(const struct hist_bins *hist, uint32_t aggr,
 	return true;
 }
 
-/* Test */
+/*
+ * With black on screen, enable the histogram, flip to 25% gray, read its
+ * histogram and let the DPST library compute an IET entry for it at the
+ * maximum aggressiveness level. Returns whether the library converged.
+ */
+static bool dpst_gray_entry(data_t *data, struct hist_bins *hist,
+			    uint32_t entry[DPST_IET_ENTRY_LEN], int *nr_calls)
+{
+	drmModeModeInfo *mode = igt_output_get_mode(data->edp_output);
+	uint32_t lib_bl;
+	bool converged;
+
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+
+	igt_assert_f(hist_wait_event(data, &data->black_fb, &data->gray_fb),
+		     "No histogram event after flipping to gray\n");
+	hist_read_bins(data, hist);
+
+	if (abs(hist->peak - DPST_REF_PEAK_BIN) > 1)
+		igt_warn("Histogram peak in bin %d, expected %d\n",
+			 hist->peak, DPST_REF_PEAK_BIN);
+
+	converged = dpst_compute_entry(hist, DPST_MAX_AGGRESSIVENESS, mode,
+				       entry, nr_calls);
+
+	/* Never send 0%, it blanks the panel */
+	lib_bl = entry[DPST_IET_LUT_LENGTH];
+	igt_assert_f(lib_bl > 0 && lib_bl <= IET_BACKLIGHT_FULL,
+		     "DPST library backlight %u out of range (0, %d]\n",
+		     lib_bl, IET_BACKLIGHT_FULL);
+
+	return converged;
+}
+
+/* Tests */
 
 static void dpst_ref_log(uint64_t pixels, int tol,
 			 const struct dpst_ref_capture *cap)
@@ -867,7 +909,6 @@ static void dpst_reference_capture(data_t *data)
 	int tol = max(data->bl.max / 100, 1);
 	uint32_t neutral[DPST_IET_ENTRY_LEN];
 	struct dpst_ref_capture cap = {};
-	uint32_t lib_bl;
 
 	data->pipe_crc = igt_pipe_crc_new(data->drm_fd, crtc->crtc_index,
 					  IGT_PIPE_CRC_SOURCE_AUTO);
@@ -879,19 +920,11 @@ static void dpst_reference_capture(data_t *data)
 	cap.bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
 	igt_assert_eq(igt_backlight_write(cap.bl_set, "brightness", &data->bl), 0);
 
-	/* 2. Black is on screen since edp_setup(): enable the histogram */
-	enable_and_verify_global_histogram(data, data->edp_pipe);
+	/* 2. Black is on screen since edp_setup(): gray histogram, library entry */
+	cap.lib_converged = dpst_gray_entry(data, &cap.hist, cap.entry,
+					    &cap.lib_calls);
 
-	/* 3. Flip black -> gray and wait for the gray histogram */
-	igt_assert_f(hist_wait_event(data, &data->black_fb, &data->gray_fb),
-		     "No histogram event after flipping to gray\n");
-	hist_read_bins(data, &cap.hist);
-
-	if (abs(cap.hist.peak - DPST_REF_PEAK_BIN) > 1)
-		igt_warn("Histogram peak in bin %d, expected %d\n",
-			 cap.hist.peak, DPST_REF_PEAK_BIN);
-
-	/* 4. Baseline: neutral entry, pixels x1.0 and backlight 100% */
+	/* 3. Baseline: neutral entry, pixels x1.0 and backlight 100% */
 	iet_commit(data, neutral);
 	cap.bl_base = bl_read_settled(data);
 	igt_pipe_crc_collect_crc(data->pipe_crc, &cap.crc_base);
@@ -900,15 +933,7 @@ static void dpst_reference_capture(data_t *data)
 		     "Neutral entry changed the backlight: set %d, read %d\n",
 		     cap.bl_set, cap.bl_base);
 
-	/* 5. Let the DPST library decide; never send 0%, it blanks the panel */
-	cap.lib_converged = dpst_compute_entry(&cap.hist, DPST_MAX_AGGRESSIVENESS,
-					       mode, cap.entry, &cap.lib_calls);
-	lib_bl = cap.entry[DPST_IET_LUT_LENGTH];
-	igt_assert_f(lib_bl > 0 && lib_bl <= IET_BACKLIGHT_FULL,
-		     "DPST library backlight %u out of range (0, %d]\n",
-		     lib_bl, IET_BACKLIGHT_FULL);
-
-	/* 6. DPST on */
+	/* 4. DPST on */
 	iet_commit(data, cap.entry);
 	cap.bl_dpst = bl_read_settled(data);
 	igt_pipe_crc_collect_crc(data->pipe_crc, &cap.crc_dpst);
@@ -917,12 +942,56 @@ static void dpst_reference_capture(data_t *data)
 		     "DPST raised the backlight: base %d, dpst %d\n",
 		     cap.bl_base, cap.bl_dpst);
 
-	/* 7. Clean off: neutral entry first (kernel does not restore), then disable */
+	/* 5. Clean off: neutral entry first (kernel does not restore), then disable */
 	iet_commit(data, neutral);
 	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
 	cap.bl_restored = bl_read_settled(data);
 
 	dpst_ref_log((uint64_t)mode->hdisplay * mode->vdisplay, tol, &cap);
+}
+
+static void dpst_backlight_reduction(data_t *data)
+{
+	int tol = max(data->bl.max / 100, 1);
+	uint32_t neutral[DPST_IET_ENTRY_LEN];
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	struct hist_bins hist;
+	int bl_set, bl_ref, bl_dpst, bl_expected;
+	uint32_t lib_bl;
+	int nr_calls;
+
+	iet_neutral_entry(neutral);
+
+	/* 1. Disabled reference: the kernel saves this as "100%" on enable */
+	bl_set = data->bl.max * DPST_REF_BRIGHTNESS_PCT / 100;
+	igt_assert_eq(igt_backlight_write(bl_set, "brightness", &data->bl), 0);
+	bl_ref = bl_read_settled(data);
+
+	/* 2. Black is on screen since edp_setup(): gray histogram, library entry */
+	dpst_gray_entry(data, &hist, entry, &nr_calls);
+	lib_bl = entry[DPST_IET_LUT_LENGTH];
+	igt_assert_f(lib_bl < IET_BACKLIGHT_FULL,
+		     "DPST library asks for no backlight reduction on 25%% gray\n");
+
+	/* 3. DPST on */
+	iet_commit(data, entry);
+	bl_dpst = bl_read_settled(data);
+
+	/* Same rounding as the kernel */
+	bl_expected = DIV_ROUND_CLOSEST(lib_bl * bl_ref, IET_BACKLIGHT_FULL);
+	igt_info("Backlight: reference %d, DPST %d, expected %d (%u/%d)\n",
+		 bl_ref, bl_dpst, bl_expected, lib_bl, IET_BACKLIGHT_FULL);
+
+	igt_assert_f(bl_dpst < bl_ref,
+		     "DPST did not reduce the backlight: reference %d, DPST %d\n",
+		     bl_ref, bl_dpst);
+	igt_assert_f(abs(bl_dpst - bl_expected) <= tol,
+		     "Backlight %d, expected %d (+-%d)\n",
+		     bl_dpst, bl_expected, tol);
+
+	/* 4. Clean off: neutral entry first (kernel does not restore), then disable */
+	iet_commit(data, neutral);
+	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
 }
 #endif
 
@@ -1042,6 +1111,15 @@ static void run_dpst_reference_capture(data_t *data)
 #endif
 }
 
+static void run_dpst_backlight_reduction(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_backlight_reduction);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1093,6 +1171,13 @@ int igt_main()
 		     "IET entry with a neutral IET entry and with the DPST library entry.");
 	igt_subtest_with_dynamic("dpst-reference-capture")
 		run_dpst_reference_capture(&data);
+
+	igt_describe("On an eDP panel, read the brightness with the histogram disabled, "
+		     "then enable the histogram, flip from black to 25% gray and commit "
+		     "the DPST library entry. The backlight must drop to the requested "
+		     "percentage of the disabled reference.");
+	igt_subtest_with_dynamic("dpst-backlight-reduction")
+		run_dpst_backlight_reduction(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
