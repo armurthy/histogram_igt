@@ -20,6 +20,7 @@
 #include <string.h>
 
 #include "igt.h"
+#include "igt_psr.h"
 #include "igt_vec.h"
 
 #ifdef HAVE_LIBGHE
@@ -116,12 +117,22 @@
  *              memory and resume, the histogram must still be enabled: the
  *              property reads back enabled and a picture change raises a
  *              histogram event
+ *
+ * SUBTEST: dpst-psr-exit-on-iet-write
+ * Description: On an eDP panel with PSR2 selective fetch, enable the
+ *              histogram, show a static 25% gray image and wait for PSR to
+ *              enter. Then commit a multi-entry IET blob that steps from the
+ *              neutral entry to the DPST library entry, one entry per frame.
+ *              While the entries are written, PSR must leave self-refresh so
+ *              each entry reaches the panel, and after the last entry PSR
+ *              must enter again
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
 
 typedef struct data {
 	int drm_fd;
+	int debugfs_fd;
 	igt_fb_t fb[5];
 	igt_display_t display;
 	struct drm_histogram_caps caps_data;
@@ -567,6 +578,8 @@ static void flip_fb(data_t *data, enum pipe pipe, igt_output_t *output, struct i
 /* An IET entry with a clearly visible effect: pixels x1.25, backlight 50% */
 #define IET_SAMPLE_BOOST		640
 #define IET_BACKLIGHT_HALF		5000
+/* dpst-psr-exit-on-iet-write: entries in the blob, one is written per frame */
+#define DPST_PSR_IET_ENTRIES		60
 
 /*
  * 25% gray is dark enough that DPST has room to dim the backlight. The bins
@@ -1262,6 +1275,79 @@ static void dpst_suspend(data_t *data)
 
 	hist_assert_running(data, "after resume");
 }
+
+/*
+ * The kernel writes one IET entry per frame from a worker, without an
+ * atomic commit, so nothing else wakes the panel from self-refresh. No
+ * vblank waits and no pipe CRC here: both keep PSR from entering.
+ */
+static void dpst_psr_exit_on_iet_write(data_t *data)
+{
+	drmModeModeInfo *mode = igt_output_get_mode(data->edp_output);
+	igt_output_t *output = data->edp_output;
+	uint32_t ramp[DPST_PSR_IET_ENTRIES * DPST_IET_ENTRY_LEN];
+	uint32_t entry[DPST_IET_ENTRY_LEN], neutral[DPST_IET_ENTRY_LEN];
+	uint64_t window_ns = (uint64_t)DPST_PSR_IET_ENTRIES * NSEC_PER_SEC / mode->vrefresh;
+	uint64_t stuck_ns = 0;
+	struct timespec start = {};
+	struct udev_monitor *mon;
+	struct hist_bins hist;
+	bool hist_event;
+	int nr_calls;
+	int i, k;
+
+	igt_require_f(psr_sink_support(data->drm_fd, data->debugfs_fd,
+				       PSR_MODE_2_SEL_FETCH, output),
+		      "eDP panel has no PSR2 selective update support\n");
+	igt_assert(psr_enable(data->drm_fd, data->debugfs_fd,
+			      PSR_MODE_2_SEL_FETCH, output));
+
+	iet_neutral_entry(neutral);
+	dpst_gray_entry(data, &hist, entry, &nr_calls);
+
+	igt_require_f(selective_fetch_check(data->debugfs_fd, output),
+		      "PSR2 selective fetch not enabled on %s\n", igt_output_name(output));
+	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
+		     "PSR did not enter on the static gray image\n");
+
+	/* Step from the neutral entry to the library entry */
+	for (k = 0; k < DPST_PSR_IET_ENTRIES; k++)
+		for (i = 0; i < DPST_IET_ENTRY_LEN; i++)
+			ramp[k * DPST_IET_ENTRY_LEN + i] = neutral[i] +
+				((int64_t)entry[i] - neutral[i]) * (k + 1) /
+				DPST_PSR_IET_ENTRIES;
+
+	mon = igt_watch_uevents();
+	set_pixel_factor(data, data->edp_pipe, ramp, ARRAY_SIZE(ramp),
+			 data->iet_caps.iet_mode);
+	igt_display_commit2(&data->display, COMMIT_ATOMIC);
+
+	/* About once per frame, PSR must not stay in self-refresh */
+	igt_nsec_elapsed(&start);
+	while (igt_nsec_elapsed(&start) < window_ns) {
+		if (!psr_wait_update(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output)) {
+			stuck_ns = igt_nsec_elapsed(&start);
+			break;
+		}
+		usleep(USEC_PER_SEC / mode->vrefresh);
+	}
+
+	/* A histogram event cancels the pending entries */
+	hist_event = igt_global_histogram_event_detected(mon, 0);
+	igt_cleanup_uevents(mon);
+	igt_assert_f(!hist_event,
+		     "Histogram event during the IET write on a static image\n");
+
+	igt_assert_f(!stuck_ns,
+		     "PSR stayed in self-refresh during the IET write, at about entry %u of %d\n",
+		     (unsigned int)(stuck_ns * mode->vrefresh / NSEC_PER_SEC) + 1,
+		     DPST_PSR_IET_ENTRIES);
+
+	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
+		     "PSR did not enter again after the last IET entry\n");
+
+	iet_commit(data, neutral);
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1434,6 +1520,15 @@ static void run_dpst_suspend(data_t *data)
 #endif
 }
 
+static void run_dpst_psr_exit_on_iet_write(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_psr_exit_on_iet_write);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1444,6 +1539,7 @@ int igt_main()
 		igt_display_require(&data.display, data.drm_fd);
 		igt_display_require_output(&data.display);
 		igt_require(data.display.is_atomic);
+		data.debugfs_fd = igt_debugfs_dir(data.drm_fd);
 	}
 
 	igt_describe("Test to enable histogram, flip monochrome fbs, wait for histogram "
@@ -1523,8 +1619,15 @@ int igt_main()
 	igt_subtest_with_dynamic("dpst-suspend")
 		run_dpst_suspend(&data);
 
+	igt_describe("On an eDP panel with PSR2 selective fetch, commit a multi-entry IET "
+		     "blob on a static image. PSR must leave self-refresh while the "
+		     "entries are written and enter again after the last one.");
+	igt_subtest_with_dynamic("dpst-psr-exit-on-iet-write")
+		run_dpst_psr_exit_on_iet_write(&data);
+
 	igt_fixture() {
 		igt_display_fini(&data.display);
+		close(data.debugfs_fd);
 		drm_close_driver(data.drm_fd);
 	}
 }
