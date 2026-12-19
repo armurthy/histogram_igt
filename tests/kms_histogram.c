@@ -103,6 +103,12 @@
  *              commit must succeed and be ignored: backlight, pipe CRC and
  *              histogram events stay unchanged, also after the histogram is
  *              enabled later
+ *
+ * SUBTEST: dpst-dpms
+ * Description: On an eDP panel, enable the histogram and check that a
+ *              picture change raises a histogram event. After DPMS off and
+ *              on, the histogram must still be enabled: the property reads
+ *              back enabled and a picture change raises a histogram event
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -1214,6 +1220,31 @@ static void dpst_negative_disabled(data_t *data)
 
 	configure_and_verify_histogram(data, data->edp_pipe, &data->caps_data, false);
 }
+
+/*
+ * The histogram is running when its property reads back enabled and a
+ * picture change raises a histogram event.
+ */
+static void hist_assert_running(data_t *data, const char *when)
+{
+	igt_assert_f(is_global_histogram_enabled(data, data->edp_pipe),
+		     "Histogram property reads back disabled %s\n", when);
+	igt_assert_f(hist_wait_event(data, &data->black_fb, &data->gray_fb),
+		     "No histogram event %s\n", when);
+}
+
+static void dpst_dpms(data_t *data)
+{
+	drmModeConnector *connector = data->edp_output->config.connector;
+
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+	hist_assert_running(data, "before DPMS off");
+
+	kmstest_set_connector_dpms(data->drm_fd, connector, DRM_MODE_DPMS_OFF);
+	kmstest_set_connector_dpms(data->drm_fd, connector, DRM_MODE_DPMS_ON);
+
+	hist_assert_running(data, "after DPMS on");
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1368,6 +1399,15 @@ static void run_dpst_negative_disabled(data_t *data)
 #endif
 }
 
+static void run_dpst_dpms(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_dpms);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1445,6 +1485,11 @@ int igt_main()
 		     "must succeed and be ignored, also after the histogram is enabled.");
 	igt_subtest_with_dynamic("dpst-negative-disabled")
 		run_dpst_negative_disabled(&data);
+
+	igt_describe("On an eDP panel, enable the histogram, then DPMS off and on. The "
+		     "histogram must still be enabled and raise events on picture changes.");
+	igt_subtest_with_dynamic("dpst-dpms")
+		run_dpst_dpms(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
