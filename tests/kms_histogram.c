@@ -109,6 +109,13 @@
  *              picture change raises a histogram event. After DPMS off and
  *              on, the histogram must still be enabled: the property reads
  *              back enabled and a picture change raises a histogram event
+ *
+ * SUBTEST: dpst-suspend
+ * Description: On an eDP panel, enable the histogram and check that a
+ *              picture change raises a histogram event. After suspend to
+ *              memory and resume, the histogram must still be enabled: the
+ *              property reads back enabled and a picture change raises a
+ *              histogram event
  */
 
 IGT_TEST_DESCRIPTION("This test will verify the display histogram.");
@@ -1245,6 +1252,16 @@ static void dpst_dpms(data_t *data)
 
 	hist_assert_running(data, "after DPMS on");
 }
+
+static void dpst_suspend(data_t *data)
+{
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+	hist_assert_running(data, "before suspend");
+
+	igt_system_suspend_autoresume(SUSPEND_STATE_MEM, SUSPEND_TEST_NONE);
+
+	hist_assert_running(data, "after resume");
+}
 #endif
 
 static void prepare_pipe(data_t *data, enum pipe pipe, igt_output_t *output, bool color_fb)
@@ -1408,6 +1425,15 @@ static void run_dpst_dpms(data_t *data)
 #endif
 }
 
+static void run_dpst_suspend(data_t *data)
+{
+#ifdef HAVE_LIBDPST
+	run_edp_test(data, dpst_suspend);
+#else
+	igt_skip("DPST algorithm library not found.\n");
+#endif
+}
+
 int igt_main()
 {
 	data_t data = {};
@@ -1490,6 +1516,12 @@ int igt_main()
 		     "histogram must still be enabled and raise events on picture changes.");
 	igt_subtest_with_dynamic("dpst-dpms")
 		run_dpst_dpms(&data);
+
+	igt_describe("On an eDP panel, enable the histogram, then suspend to memory and "
+		     "resume. The histogram must still be enabled and raise events on "
+		     "picture changes.");
+	igt_subtest_with_dynamic("dpst-suspend")
+		run_dpst_suspend(&data);
 
 	igt_fixture() {
 		igt_display_fini(&data.display);
