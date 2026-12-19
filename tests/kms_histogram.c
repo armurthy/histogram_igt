@@ -118,6 +118,13 @@
  *              property reads back enabled and a picture change raises a
  *              histogram event
  *
+ * SUBTEST: global-psr
+ * Description: On an eDP panel with PSR2 selective fetch, enable the
+ *              histogram, show a static black image and wait for PSR to
+ *              enter. Flipping to 25% gray from self-refresh must raise a
+ *              histogram event, the histogram data must be readable, and PSR
+ *              must enter again without sink errors
+ *
  * SUBTEST: dpst-psr-exit-on-iet-write
  * Description: On an eDP panel with PSR2 selective fetch, enable the
  *              histogram, show a static 25% gray image and wait for PSR to
@@ -552,61 +559,9 @@ static void flip_fb(data_t *data, enum pipe pipe, igt_output_t *output, struct i
 	igt_display_commit2(&data->display, COMMIT_ATOMIC);
 }
 
-#ifdef HAVE_LIBDPST
-/*
- * dpst-reference-capture
- *
- * Flip from black to 25% gray, then at the maximum aggressiveness level
- * measure the panel once with a neutral IET entry (pixels x1.0, backlight 100%) and once with
- * the entry computed by the DPST library, and log both. This is a
- * data-gathering test: it only asserts that the captured data is usable,
- * not that the DPST result is good.
- */
-#define DPST_REF_BRIGHTNESS_PCT		80	/* start brightness, % of max */
-#define DPST_IET_ENTRY_LEN		(DPST_IET_LUT_LENGTH + 1)
-/* The kernel programs IET samples in 1.9 fixed point, so 512 is 1.0 */
-#define IET_SAMPLE_UNITY		512
-/* Last element of an IET entry: backlight in x100 percent, 10000 is 100% */
-#define IET_BACKLIGHT_FULL		10000
-#define DPST_LIB_MAX_CALLS		1000
-#define DPST_LIB_STABLE_CALLS		5
-#define HIST_EVENT_TIMEOUT_S		2
-#define HIST_EVENT_RETRIES		5
-#define BL_SETTLE_MAX_FRAMES		30
-/* Time allowed for the kernel to phase the backlight back after disable */
-#define DPST_RESTORE_MAX_FRAMES		120
-/* An IET entry with a clearly visible effect: pixels x1.25, backlight 50% */
-#define IET_SAMPLE_BOOST		640
-#define IET_BACKLIGHT_HALF		5000
-/* dpst-psr-exit-on-iet-write: entries in the blob, one is written per frame */
-#define DPST_PSR_IET_ENTRIES		60
-
-/*
- * 25% gray is dark enough that DPST has room to dim the backlight. The bins
- * split the pixel range evenly, so a solid gray lands in the bin at the same
- * fraction of the bin count: 0.25 * 32 = bin 8, at any pixel bit depth.
- */
+/* 25% gray is dark enough that DPST has room to dim the backlight */
 #define DPST_REF_GRAY			0.25
-#define DPST_REF_PEAK_BIN		((int)(DPST_REF_GRAY * DPST_BIN_COUNT))
-
-struct hist_bins {
-	uint32_t bin[DPST_BIN_COUNT];
-	uint64_t sum;
-	int peak;
-};
-
-struct dpst_ref_capture {
-	int bl_set;		/* brightness written before enabling the histogram */
-	int bl_base;		/* actual_brightness with the neutral entry */
-	int bl_dpst;		/* actual_brightness with the library entry */
-	int bl_restored;	/* actual_brightness after neutral entry + disable */
-	int lib_calls;
-	bool lib_converged;
-	struct hist_bins hist;
-	uint32_t entry[DPST_IET_ENTRY_LEN];
-	igt_crc_t crc_base;
-	igt_crc_t crc_dpst;
-};
+#define HIST_EVENT_TIMEOUT_S		2
 
 /* eDP fixture */
 
@@ -620,13 +575,6 @@ static void edp_restore_brightness(data_t *data)
 
 	igt_backlight_write(data->orig_brightness, "brightness", &data->bl);
 	data->orig_brightness = -1;
-}
-
-/* On crash or signal, display commits are unsafe: only restore brightness */
-static void edp_exit_handler(int sig)
-{
-	if (exit_data)
-		edp_restore_brightness(exit_data);
 }
 
 static void edp_setup(data_t *data, enum pipe pipe, igt_output_t *output)
@@ -712,6 +660,112 @@ static void run_edp_test(data_t *data, edp_test_t setup, edp_test_t test)
 	}
 
 	igt_skip("No connected eDP output on a pipe with histogram support.\n");
+}
+
+/*
+ * Global histogram under PSR. No vblank waits and no pipe CRC here: both
+ * keep PSR from entering.
+ */
+static void global_psr_setup(data_t *data)
+{
+	igt_output_t *output = data->edp_output;
+
+	igt_require_f(psr_sink_support(data->drm_fd, data->debugfs_fd,
+				       PSR_MODE_2_SEL_FETCH, output),
+		      "eDP panel has no PSR2 selective update support\n");
+	igt_assert(psr_enable(data->drm_fd, data->debugfs_fd,
+			      PSR_MODE_2_SEL_FETCH, output));
+
+	enable_and_verify_global_histogram(data, data->edp_pipe);
+
+	igt_require_f(selective_fetch_check(data->debugfs_fd, output),
+		      "PSR2 selective fetch not enabled on %s\n", igt_output_name(output));
+	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
+		     "PSR did not enter on the static black image\n");
+}
+
+static void global_psr(data_t *data)
+{
+	igt_output_t *output = data->edp_output;
+	drmModePropertyBlobRes *blob;
+	struct udev_monitor *mon;
+	bool hist_event;
+
+	mon = igt_watch_uevents();
+	igt_flush_uevents(mon);
+	flip_fb(data, data->edp_pipe, output, &data->gray_fb);
+	hist_event = igt_global_histogram_event_detected(mon, HIST_EVENT_TIMEOUT_S);
+	igt_cleanup_uevents(mon);
+	igt_assert_f(hist_event,
+		     "No histogram event after flipping to gray from PSR self-refresh\n");
+
+	blob = get_global_histogram_data(data, data->edp_pipe);
+	igt_assert_f(blob && blob->data, "Failed to get HISTOGRAM_DATA blob\n");
+	drmModeFreePropertyBlob(blob);
+
+	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
+		     "PSR did not enter again after the histogram event\n");
+	psr_sink_error_check(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output);
+}
+
+#ifdef HAVE_LIBDPST
+/*
+ * dpst-reference-capture
+ *
+ * Flip from black to 25% gray, then at the maximum aggressiveness level
+ * measure the panel once with a neutral IET entry (pixels x1.0, backlight 100%) and once with
+ * the entry computed by the DPST library, and log both. This is a
+ * data-gathering test: it only asserts that the captured data is usable,
+ * not that the DPST result is good.
+ */
+#define DPST_REF_BRIGHTNESS_PCT		80	/* start brightness, % of max */
+#define DPST_IET_ENTRY_LEN		(DPST_IET_LUT_LENGTH + 1)
+/* The kernel programs IET samples in 1.9 fixed point, so 512 is 1.0 */
+#define IET_SAMPLE_UNITY		512
+/* Last element of an IET entry: backlight in x100 percent, 10000 is 100% */
+#define IET_BACKLIGHT_FULL		10000
+#define DPST_LIB_MAX_CALLS		1000
+#define DPST_LIB_STABLE_CALLS		5
+#define HIST_EVENT_RETRIES		5
+#define BL_SETTLE_MAX_FRAMES		30
+/* Time allowed for the kernel to phase the backlight back after disable */
+#define DPST_RESTORE_MAX_FRAMES		120
+/* An IET entry with a clearly visible effect: pixels x1.25, backlight 50% */
+#define IET_SAMPLE_BOOST		640
+#define IET_BACKLIGHT_HALF		5000
+/* dpst-psr-exit-on-iet-write: entries in the blob, one is written per frame */
+#define DPST_PSR_IET_ENTRIES		60
+
+/*
+ * The bins split the pixel range evenly, so a solid gray lands in the bin at
+ * the same fraction of the bin count: 0.25 * 32 = bin 8, at any pixel bit depth.
+ */
+#define DPST_REF_PEAK_BIN		((int)(DPST_REF_GRAY * DPST_BIN_COUNT))
+
+struct hist_bins {
+	uint32_t bin[DPST_BIN_COUNT];
+	uint64_t sum;
+	int peak;
+};
+
+struct dpst_ref_capture {
+	int bl_set;		/* brightness written before enabling the histogram */
+	int bl_base;		/* actual_brightness with the neutral entry */
+	int bl_dpst;		/* actual_brightness with the library entry */
+	int bl_restored;	/* actual_brightness after neutral entry + disable */
+	int lib_calls;
+	bool lib_converged;
+	struct hist_bins hist;
+	uint32_t entry[DPST_IET_ENTRY_LEN];
+	igt_crc_t crc_base;
+	igt_crc_t crc_dpst;
+};
+
+/* On crash or signal, display commits are unsafe: only restore brightness */
+static void edp_exit_handler(int sig)
+{
+	if (exit_data)
+		edp_restore_brightness(exit_data);
 }
 
 /* Setup for the DPST tests, after edp_setup() */
@@ -1624,6 +1678,12 @@ int igt_main()
 		     "picture changes.");
 	igt_subtest_with_dynamic("dpst-suspend")
 		run_dpst_suspend(&data);
+
+	igt_describe("On an eDP panel with PSR2 selective fetch, flip from black to gray "
+		     "while PSR is in self-refresh. A histogram event must arrive and PSR "
+		     "must enter again.");
+	igt_subtest_with_dynamic("global-psr")
+		run_edp_test(&data, global_psr_setup, global_psr);
 
 	igt_describe("On an eDP panel with PSR2 selective fetch, commit a multi-entry IET "
 		     "blob on a static image. PSR must leave self-refresh while the "
