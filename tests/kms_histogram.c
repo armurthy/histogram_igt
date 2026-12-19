@@ -125,6 +125,12 @@
  *              histogram event, the histogram data must be readable, and PSR
  *              must enter again without sink errors
  *
+ * SUBTEST: global-psr-idle
+ * Description: On an eDP panel with PSR2 selective fetch, enable the
+ *              histogram, show a static black image and wait for PSR to
+ *              enter. With nothing changing on screen, no histogram event may
+ *              arrive and PSR must stay in self-refresh
+ *
  * SUBTEST: dpst-psr-exit-on-iet-write
  * Description: On an eDP panel with PSR2 selective fetch, enable the
  *              histogram, show a static 25% gray image and wait for PSR to
@@ -706,6 +712,24 @@ static void global_psr(data_t *data)
 	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
 		     "PSR did not enter again after the histogram event\n");
 	psr_sink_error_check(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output);
+}
+
+static void global_psr_idle(data_t *data)
+{
+	igt_output_t *output = data->edp_output;
+	struct udev_monitor *mon;
+	bool hist_event;
+
+	mon = igt_watch_uevents();
+	igt_flush_uevents(mon);
+	hist_event = igt_global_histogram_event_detected(mon, HIST_EVENT_TIMEOUT_S);
+	igt_cleanup_uevents(mon);
+	igt_assert_f(!hist_event,
+		     "Histogram event on a static image in PSR self-refresh\n");
+
+	igt_assert_f(psr_wait_entry(data->debugfs_fd, PSR_MODE_2_SEL_FETCH, output),
+		     "PSR not in self-refresh after %d s on a static image\n",
+		     HIST_EVENT_TIMEOUT_S);
 }
 
 #ifdef HAVE_LIBDPST
@@ -1684,6 +1708,12 @@ int igt_main()
 		     "must enter again.");
 	igt_subtest_with_dynamic("global-psr")
 		run_edp_test(&data, global_psr_setup, global_psr);
+
+	igt_describe("On an eDP panel with PSR2 selective fetch, keep a static image in "
+		     "PSR self-refresh. No histogram event may arrive and PSR must stay in "
+		     "self-refresh.");
+	igt_subtest_with_dynamic("global-psr-idle")
+		run_edp_test(&data, global_psr_setup, global_psr_idle);
 
 	igt_describe("On an eDP panel with PSR2 selective fetch, commit a multi-entry IET "
 		     "blob on a static image. PSR must leave self-refresh while the "
