@@ -631,31 +631,11 @@ static void edp_exit_handler(int sig)
 
 static void edp_setup(data_t *data, enum pipe pipe, igt_output_t *output)
 {
-	static bool exit_handler_installed;
 	drmModeModeInfo *mode = igt_output_get_mode(output);
-	struct drm_histogram_caps hist_caps;
 
 	data->edp_pipe = pipe;
 	data->edp_output = output;
 	data->orig_brightness = -1;
-
-	memset(&data->bl, 0, sizeof(data->bl));
-	snprintf(data->bl.backlight_dir_path, sizeof(data->bl.backlight_dir_path),
-		 "%s", BACKLIGHT_PATH);
-	snprintf(data->bl.path, sizeof(data->bl.path), "intel_backlight");
-
-	igt_require_f(igt_backlight_read(&data->bl.max, "max_brightness", &data->bl) == 0,
-		      "No %s/%s\n", BACKLIGHT_PATH, data->bl.path);
-	igt_require_f(data->bl.max > 0, "%s/%s has max_brightness 0\n",
-		      BACKLIGHT_PATH, data->bl.path);
-	igt_assert_eq(igt_backlight_read(&data->orig_brightness, "brightness",
-					 &data->bl), 0);
-
-	exit_data = data;
-	if (!exit_handler_installed) {
-		igt_install_exit_handler(edp_exit_handler);
-		exit_handler_installed = true;
-	}
 
 	igt_assert(igt_create_color_fb(data->drm_fd, mode->hdisplay, mode->vdisplay,
 				       DRM_FORMAT_XRGB8888, DRM_FORMAT_MOD_LINEAR,
@@ -667,16 +647,6 @@ static void edp_setup(data_t *data, enum pipe pipe, igt_output_t *output)
 
 	/* Modeset with something on screen before reading caps */
 	flip_fb(data, pipe, output, &data->black_fb);
-
-	iet_get_caps(data, pipe, &data->iet_caps);
-	igt_assert_f(data->iet_caps.nr_iet_lut_entries == DPST_IET_LUT_LENGTH,
-		     "IET LUT length mismatch: kernel %u, DPST library %d\n",
-		     data->iet_caps.nr_iet_lut_entries, DPST_IET_LUT_LENGTH);
-
-	get_histogram_caps(data, pipe, &hist_caps);
-	igt_assert_f(hist_caps.bins_count == DPST_BIN_COUNT,
-		     "Histogram bin count mismatch: kernel %u, DPST library %d\n",
-		     hist_caps.bins_count, DPST_BIN_COUNT);
 }
 
 /* Runs after the subtest whether it passed or failed */
@@ -706,10 +676,10 @@ static void edp_cleanup(data_t *data)
 typedef void (*edp_test_t)(data_t *data);
 
 /*
- * DPST is restricted to eDP: run the test once, on the first eDP output
- * driven by a pipe with histogram support.
+ * Run the test once, on the first eDP output driven by a pipe with
+ * histogram support. setup runs after edp_setup().
  */
-static void run_edp_test(data_t *data, edp_test_t test)
+static void run_edp_test(data_t *data, edp_test_t setup, edp_test_t test)
 {
 	igt_output_t *output;
 	igt_crtc_t *crtc;
@@ -731,6 +701,7 @@ static void run_edp_test(data_t *data, edp_test_t test)
 			igt_dynamic_f("pipe-%s-%s", kmstest_pipe_name(crtc->pipe),
 				      igt_output_name(output)) {
 				edp_setup(data, crtc->pipe, output);
+				setup(data);
 				test(data);
 			}
 
@@ -741,6 +712,41 @@ static void run_edp_test(data_t *data, edp_test_t test)
 	}
 
 	igt_skip("No connected eDP output on a pipe with histogram support.\n");
+}
+
+/* Setup for the DPST tests, after edp_setup() */
+static void dpst_setup(data_t *data)
+{
+	static bool exit_handler_installed;
+	struct drm_histogram_caps hist_caps;
+
+	memset(&data->bl, 0, sizeof(data->bl));
+	snprintf(data->bl.backlight_dir_path, sizeof(data->bl.backlight_dir_path),
+		 "%s", BACKLIGHT_PATH);
+	snprintf(data->bl.path, sizeof(data->bl.path), "intel_backlight");
+
+	igt_require_f(igt_backlight_read(&data->bl.max, "max_brightness", &data->bl) == 0,
+		      "No %s/%s\n", BACKLIGHT_PATH, data->bl.path);
+	igt_require_f(data->bl.max > 0, "%s/%s has max_brightness 0\n",
+		      BACKLIGHT_PATH, data->bl.path);
+	igt_assert_eq(igt_backlight_read(&data->orig_brightness, "brightness",
+					 &data->bl), 0);
+
+	exit_data = data;
+	if (!exit_handler_installed) {
+		igt_install_exit_handler(edp_exit_handler);
+		exit_handler_installed = true;
+	}
+
+	iet_get_caps(data, data->edp_pipe, &data->iet_caps);
+	igt_assert_f(data->iet_caps.nr_iet_lut_entries == DPST_IET_LUT_LENGTH,
+		     "IET LUT length mismatch: kernel %u, DPST library %d\n",
+		     data->iet_caps.nr_iet_lut_entries, DPST_IET_LUT_LENGTH);
+
+	get_histogram_caps(data, data->edp_pipe, &hist_caps);
+	igt_assert_f(hist_caps.bins_count == DPST_BIN_COUNT,
+		     "Histogram bin count mismatch: kernel %u, DPST library %d\n",
+		     hist_caps.bins_count, DPST_BIN_COUNT);
 }
 
 /* Helpers */
@@ -1460,7 +1466,7 @@ static void run_dpst_test(data_t *data, bool color_fb)
 static void run_dpst_reference_capture(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_reference_capture);
+	run_edp_test(data, dpst_setup, dpst_reference_capture);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1469,7 +1475,7 @@ static void run_dpst_reference_capture(data_t *data)
 static void run_dpst_backlight_reduction(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_backlight_reduction);
+	run_edp_test(data, dpst_setup, dpst_backlight_reduction);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1478,7 +1484,7 @@ static void run_dpst_backlight_reduction(data_t *data)
 static void run_dpst_disable_restore(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_disable_restore);
+	run_edp_test(data, dpst_setup, dpst_disable_restore);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1487,7 +1493,7 @@ static void run_dpst_disable_restore(data_t *data)
 static void run_dpst_aggressiveness(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_aggressiveness);
+	run_edp_test(data, dpst_setup, dpst_aggressiveness);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1496,7 +1502,7 @@ static void run_dpst_aggressiveness(data_t *data)
 static void run_dpst_negative_disabled(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_negative_disabled);
+	run_edp_test(data, dpst_setup, dpst_negative_disabled);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1505,7 +1511,7 @@ static void run_dpst_negative_disabled(data_t *data)
 static void run_dpst_dpms(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_dpms);
+	run_edp_test(data, dpst_setup, dpst_dpms);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1514,7 +1520,7 @@ static void run_dpst_dpms(data_t *data)
 static void run_dpst_suspend(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_suspend);
+	run_edp_test(data, dpst_setup, dpst_suspend);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
@@ -1523,7 +1529,7 @@ static void run_dpst_suspend(data_t *data)
 static void run_dpst_psr_exit_on_iet_write(data_t *data)
 {
 #ifdef HAVE_LIBDPST
-	run_edp_test(data, dpst_psr_exit_on_iet_write);
+	run_edp_test(data, dpst_setup, dpst_psr_exit_on_iet_write);
 #else
 	igt_skip("DPST algorithm library not found.\n");
 #endif
